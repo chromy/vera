@@ -62,3 +62,8 @@ node_modules/
 # interrupted run can strand one in the repo root.  Backstop only — the checkers
 # now write to the system tempdir, not here.
 /tmp*.vera
+
+# Fuzzing output (fuzz/README.md).  The corpus IS committed; AFL's output
+# directory -- queue, crashes, stats JSON -- is per-run and disposable.
+/out/
+fuzz/out/

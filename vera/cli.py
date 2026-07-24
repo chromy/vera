@@ -24,6 +24,8 @@ Usage:
     vera test      --json <file.vera>       Test with JSON output
     vera test      --trials 50 <file.vera>  Set trial count (default 100)
     vera test      --fn name <file.vera>    Test a specific function
+    vera test      --serve <file.vera>      Watch the run live in a browser (default port 8000)
+    vera test      --serve --port 8080 <file.vera>  Live dashboard on a specific port
     vera serve     <file.vera>              Serve handle(Request -> Response) over HTTP
     vera serve     --port 8080 <file.vera>  Serve on a specific port (default 8000)
     vera fmt       <file.vera>              Format to canonical form (stdout)
@@ -42,6 +44,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from pathlib import Path
 from typing import cast
 
@@ -63,6 +66,18 @@ def _is_int_str(s: str) -> bool:
 
 
 _STDIN_PATHS: frozenset[str] = frozenset({"-", "/dev/stdin"})
+
+
+def _block_until_interrupt() -> None:
+    """Park the calling thread until Ctrl-C.
+
+    Used by ``vera test --serve`` to keep the finished run's dashboard
+    up.  A named seam rather than an inline ``Event().wait()`` so tests
+    can substitute it without patching :mod:`threading` globally —
+    ``ThreadingHTTPServer`` itself builds ``Event``s at construction
+    time, and a global patch breaks its shutdown path.
+    """
+    threading.Event().wait()
 
 
 def _load_and_parse(path: str) -> tuple[Path, str, Tree[object]]:
@@ -1196,8 +1211,18 @@ def cmd_test(
     as_json: bool = False,
     trials: int = 100,
     fn_name: str | None = None,
+    serve: bool = False,
+    port: int = 8000,
+    host: str = "127.0.0.1",
 ) -> int:
-    """Parse, type-check, and test a .vera file via contract-driven testing."""
+    """Parse, type-check, and test a .vera file via contract-driven testing.
+
+    With ``serve=True`` a live dashboard (``vera/dashboard.py``) is bound
+    first and fed the engine's progress events as the trials run, so the
+    fuzzing loop is watchable in a browser instead of only summarised at
+    the end.  The server keeps running after the run finishes — the
+    results stay on screen until Ctrl-C.
+    """
     from vera.checker import typecheck_with_artifacts
     from vera.resolver import ModuleResolver
     from vera.tester import test as run_test
@@ -1237,6 +1262,46 @@ def cmd_test(
                 print(e.format(), file=sys.stderr)
             return 1
 
+        # Bind the live dashboard before the run so the browser can be
+        # open while the first trials execute.  The engine keeps the
+        # main thread; the server threads read the shared state.
+        dashboard = None
+        httpd = None
+        if serve:
+            from vera.dashboard import DashboardState, make_dashboard_server
+
+            dashboard = DashboardState()
+            try:
+                httpd = make_dashboard_server(dashboard, host=host, port=port)
+            except OSError as err:
+                print(
+                    f"Error: could not bind {host}:{port} — {err}",
+                    file=sys.stderr,
+                )
+                return 1
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            print(
+                f"Live results on http://{host}:{httpd.server_address[1]} "
+                f"(Ctrl-C to stop)",
+            )
+
+        def finish(code: int) -> int:
+            """Keep serving the finished run until the user stops it."""
+            if httpd is None:
+                return code
+            print(
+                "\nRun complete — dashboard still serving. Ctrl-C to stop.",
+                file=sys.stderr,
+            )
+            try:
+                _block_until_interrupt()
+            except KeyboardInterrupt:
+                print("\nStopped.", file=sys.stderr)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+            return code
+
         # Run tests
         result = run_test(
             ast,
@@ -1244,6 +1309,7 @@ def cmd_test(
             file=str(p),
             trials=trials,
             fn_name=fn_name,
+            on_event=dashboard.handle_event if dashboard else None,
             resolved_modules=resolved,
             expr_semantic_types=artifacts.expr_semantic_types,
             expr_target_types=artifacts.expr_target_types,
@@ -1290,7 +1356,7 @@ def cmd_test(
                 "diagnostics": [d.to_dict() for d in result.diagnostics],
             }
             print(json.dumps(result_dict, indent=2))
-            return 1 if s.failed > 0 or has_errors else 0
+            return finish(1 if s.failed > 0 or has_errors else 0)
 
         # Human-readable output
         print(f"\nTesting: {path}\n")
@@ -1375,7 +1441,7 @@ def cmd_test(
                 f"{s.total_failures} failed"
             )
 
-        return 1 if s.failed > 0 or has_errors else 0
+        return finish(1 if s.failed > 0 or has_errors else 0)
 
     except FileNotFoundError:
         if as_json:
@@ -1607,6 +1673,7 @@ def main() -> None:
     use_write = "--write" in args
     use_check_fmt = "--check" in args and command == "fmt"
     use_explain_slots = "--explain-slots" in args
+    use_serve = "--serve" in args
 
     # Parse --fn <name> option
     fn_name: str | None = None
@@ -1705,7 +1772,10 @@ def main() -> None:
         raw_fn_args = list(args[dash_idx + 1:])
 
     # Remove flags from remaining args to find the filepath
-    skip_flags = {"--json", "--quiet", "--wat", "--write", "--check", "--explain-slots"}
+    skip_flags = {
+        "--json", "--quiet", "--wat", "--write", "--check", "--explain-slots",
+        "--serve",
+    }
     skip_next = {"--fn", "-o", "--trials", "--target", "--port", "--host", "--world"}
     remaining: list[str] = []
     i = 1  # skip command
@@ -1738,7 +1808,8 @@ def main() -> None:
         sys.exit(cmd_verify(filepath, as_json=use_json, quiet=use_quiet))
     elif command == "test":
         sys.exit(cmd_test(
-            filepath, as_json=use_json, trials=trials, fn_name=fn_name
+            filepath, as_json=use_json, trials=trials, fn_name=fn_name,
+            serve=use_serve, port=serve_port, host=serve_host,
         ))
     elif command == "compile":
         sys.exit(cmd_compile(

@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING, Any, Callable
 
 import z3
 
@@ -25,6 +25,13 @@ from vera.types import BOOL, BYTE, FLOAT64, INT, NAT, STRING, UNIT, ModuleArtifa
 
 if TYPE_CHECKING:
     from vera.resolver import ResolvedModule
+
+# A progress sink.  The engine calls it with plain JSON-serialisable
+# dicts as the run proceeds — see ``_TestEngine._emit`` for the event
+# vocabulary.  ``vera/dashboard.py`` folds these into the live
+# `vera test --serve` view; the callback is optional and the engine's
+# return value is unchanged when it is absent.
+EventSink = Callable[[dict[str, Any]], None]
 
 
 # =====================================================================
@@ -154,6 +161,7 @@ def test(
     expr_semantic_types: dict[tuple[int, int, int, int], Type] | None = None,
     expr_target_types: dict[tuple[int, int, int, int], Type] | None = None,
     module_artifacts: ModuleArtifacts | None = None,
+    on_event: EventSink | None = None,
 ) -> TestResult:
     """Test a type-checked Vera program by generating inputs from contracts.
 
@@ -173,6 +181,10 @@ def test(
     ``module_artifacts`` (#987) carries each resolved module's OWN side-tables so
     the tester-compiled WASM also emits the widen guards for IMPORTED bodies —
     the same threading ``vera run`` / ``vera compile`` use.
+
+    ``on_event`` receives progress events *as the run proceeds* (see
+    :data:`EventSink`), which is what makes the ``vera test --serve``
+    dashboard live rather than a post-mortem.
     """
     engine = _TestEngine(
         program=program,
@@ -184,6 +196,7 @@ def test(
         expr_semantic_types=expr_semantic_types,
         expr_target_types=expr_target_types,
         module_artifacts=module_artifacts,
+        on_event=on_event,
     )
     return engine.run()
 
@@ -208,6 +221,7 @@ class _TestEngine:
         expr_target_types: (
             dict[tuple[int, int, int, int], Type] | None) = None,
         module_artifacts: ModuleArtifacts | None = None,
+        on_event: EventSink | None = None,
     ) -> None:
         self.program = program
         self.source = source
@@ -223,11 +237,40 @@ class _TestEngine:
         # #987: per-module tables so the tester's WASM emits the widen guards for
         # imported bodies too (threaded into `codegen_compile` below).
         self.module_artifacts = module_artifacts
+        self.on_event = on_event
+
+    def _emit(self, type_: str, **fields: Any) -> None:
+        """Push one progress event to the sink, if any.
+
+        The vocabulary (all dicts carry ``type``):
+
+        ``run_start``   — ``file``, ``trials``, ``fn`` (the --fn filter)
+        ``targets``     — ``functions``: [{name, category, reason}], the
+                          work list, known before any trial runs
+        ``fn_start``    — ``fn``, ``trials``: a function's trials begin
+        ``trial``       — ``fn``, ``index``, ``status``, ``args``,
+                          ``message``: one executed trial
+        ``fn_result``   — the finished :class:`FunctionTestResult`
+        ``run_end``     — ``summary``, ``diagnostics``
+
+        A sink that raises would abort the run, so failures are
+        swallowed: a broken viewer must not fail the test run.
+        """
+        if self.on_event is None:
+            return
+        try:
+            self.on_event({"type": type_, **fields})
+        except Exception:  # pragma: no cover — defensive: viewer errors are not test failures
+            pass
 
     def run(self) -> TestResult:
         """Execute the full test pipeline."""
         from vera.codegen import compile as codegen_compile
         from vera.verifier import verify
+
+        self._emit(
+            "run_start", file=self.file, trials=self.trials, fn=self.fn_name,
+        )
 
         # 1. Classify functions via the verifier
         verify_result = verify(
@@ -247,6 +290,10 @@ class _TestEngine:
         verifier_errors = [
             d for d in verify_result.diagnostics if d.severity == "error"
         ]
+        self._emit("targets", functions=[
+            {"name": name, "category": cat, "reason": reason}
+            for name, cat, reason, _ in targets
+        ])
 
         # 3. Compile (needed for execution)
         compile_result = codegen_compile(
@@ -267,10 +314,15 @@ class _TestEngine:
         results: list[FunctionTestResult] = []
         diagnostics: list[Diagnostic] = verifier_errors
 
+        def record(fn_result: FunctionTestResult) -> None:
+            """Append a function's result and stream it to the sink."""
+            results.append(fn_result)
+            self._emit("fn_result", **asdict(fn_result))
+
         for fn_name, category, reason, decl in targets:
             if category == "verified":
                 summary.verified += 1
-                results.append(FunctionTestResult(
+                record(FunctionTestResult(
                     fn_name=fn_name,
                     category="verified",
                     reason=reason,
@@ -283,7 +335,7 @@ class _TestEngine:
 
             if category == "failed":
                 summary.failed += 1
-                results.append(FunctionTestResult(
+                record(FunctionTestResult(
                     fn_name=fn_name,
                     category="failed",
                     reason=reason,
@@ -296,7 +348,7 @@ class _TestEngine:
 
             if category == "skipped":
                 summary.skipped += 1
-                results.append(FunctionTestResult(
+                record(FunctionTestResult(
                     fn_name=fn_name,
                     category="skipped",
                     reason=reason,
@@ -310,7 +362,7 @@ class _TestEngine:
             # category == "tier3" — generate inputs and execute
             if compile_errors:  # pragma: no cover — compile errors already caught before tier3
                 summary.skipped += 1
-                results.append(FunctionTestResult(
+                record(FunctionTestResult(
                     fn_name=fn_name,
                     category="skipped",
                     reason="compilation errors",
@@ -324,7 +376,7 @@ class _TestEngine:
             # Check if function is exported
             if fn_name not in compile_result.exports:  # pragma: no cover — _get_targets filters private fns
                 summary.skipped += 1
-                results.append(FunctionTestResult(
+                record(FunctionTestResult(
                     fn_name=fn_name,
                     category="skipped",
                     reason="not exported (private)",
@@ -343,7 +395,7 @@ class _TestEngine:
                 unsupported_names = _unsupported_type_names(param_types)
                 skip_reason = f"cannot generate {', '.join(unsupported_names)} inputs (see #169)"
                 summary.skipped += 1
-                results.append(FunctionTestResult(
+                record(FunctionTestResult(
                     fn_name=fn_name,
                     category="skipped",
                     reason=skip_reason,
@@ -373,7 +425,7 @@ class _TestEngine:
             if not inputs:
                 # Precondition is unsatisfiable
                 summary.skipped += 1
-                results.append(FunctionTestResult(
+                record(FunctionTestResult(
                     fn_name=fn_name,
                     category="skipped",
                     reason="precondition is unsatisfiable (no valid inputs)",
@@ -385,8 +437,19 @@ class _TestEngine:
                 continue
 
             # Run trials
+            self._emit("fn_start", fn=fn_name, trials=len(inputs))
+
+            def on_trial(
+                index: int, trial: TrialResult, _fn: str = fn_name,
+            ) -> None:
+                self._emit(
+                    "trial", fn=_fn, index=index, status=trial.status,
+                    args=trial.args, message=trial.message,
+                )
+
             trial_results = _run_trials(
                 compile_result, fn_name, inputs, param_types, decl,
+                on_trial=on_trial,
             )
 
             n_passed = sum(1 for t in trial_results if t.status == "pass")
@@ -432,7 +495,7 @@ class _TestEngine:
             else:
                 summary.passed += 1
 
-            results.append(FunctionTestResult(
+            record(FunctionTestResult(
                 fn_name=fn_name,
                 category="tested",
                 reason="Tier 3 contract (runtime check)",
@@ -456,6 +519,12 @@ class _TestEngine:
             if d.severity == "error"
             and d.error_code in _VERIFICATION_ERROR_CODES
             and _failed_function_name(d) not in displayed_failed
+        )
+
+        self._emit(
+            "run_end",
+            summary=asdict(summary),
+            diagnostics=[d.to_dict() for d in diagnostics],
         )
 
         return TestResult(
@@ -891,8 +960,13 @@ def _run_trials(
     inputs: list[list[int | float | str]],
     param_types: list[Type],
     decl: ast.FnDecl,
+    on_trial: Callable[[int, TrialResult], None] | None = None,
 ) -> list[TrialResult]:
-    """Execute test trials against the compiled WASM module."""
+    """Execute test trials against the compiled WASM module.
+
+    ``on_trial`` (if given) is called with ``(index, result)`` as each
+    trial finishes — the live feed behind ``vera test --serve``.
+    """
     from vera.codegen import execute
 
     # String uses i32_pair ABI (two WASM params); Float64 has string→float
@@ -900,7 +974,7 @@ def _run_trials(
     needs_raw = any(base_type(pt) in _NEEDS_RAW for pt in param_types)
 
     results: list[TrialResult] = []
-    for args in inputs:
+    for index, args in enumerate(inputs):
         # Build descriptive arg dict
         arg_dict: dict[str, int | float | str] = {}
         slot_counts: dict[str, int] = {}
@@ -950,6 +1024,11 @@ def _run_trials(
                     fn_name=fn_name, args=arg_dict,
                     status="error", message=str(e),
                 ))
+
+        # Every branch above appends exactly one result; stream it out
+        # before the next trial starts so a viewer sees the run live.
+        if on_trial is not None:
+            on_trial(index, results[-1])
 
     return results
 
